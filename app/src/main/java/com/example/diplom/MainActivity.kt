@@ -1,38 +1,25 @@
 package com.example.diplom
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap as AndroidBitmap
-import android.graphics.Canvas
-import android.graphics.Color as AndroidColor
-import android.graphics.ImageFormat
-import android.graphics.Paint
-import android.graphics.Rect
-import android.graphics.YuvImage
+import android.graphics.*
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import android.util.Size
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
+import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FileOutputOptions
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
+import androidx.camera.video.*
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
@@ -47,10 +34,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -65,15 +50,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.diplom.ui.theme.DiplomTheme
 import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import io.github.jan.supabase.storage.storage
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
@@ -85,13 +70,16 @@ object Destinations {
     const val CAMERA_SCREEN = "camera"
 }
 
-object StoragePaths {
-    const val BUCKET_NAME = "dactyl_dataset"
-    const val SCREENSHOTS_FOLDER = "screenshots"
-    const val VIDEOS_FOLDER = "videos"
-}
-
 data class UsageStep(val number: Int, val description: String)
+
+val HAND_CONNECTIONS = listOf(
+    0 to 1, 1 to 2, 2 to 3, 3 to 4,
+    0 to 5, 5 to 6, 6 to 7, 7 to 8,
+    0 to 9, 9 to 10, 10 to 11, 11 to 12,
+    0 to 13, 13 to 14, 14 to 15, 15 to 16,
+    0 to 17, 17 to 18, 18 to 19, 19 to 20,
+    5 to 9, 9 to 13, 13 to 17
+)
 
 // ──────────────────────────────── MAIN ACTIVITY ────────────────────────────────
 
@@ -176,7 +164,7 @@ fun DactylRecognitionScreen(navController: NavController) {
         ) {
             Icon(Icons.Filled.Info, null, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Что такое дактильная азбука?", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text("Что такое дактильная азбука?", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
 
         Spacer(Modifier.height(16.dp))
@@ -196,8 +184,6 @@ fun DactylRecognitionScreen(navController: NavController) {
             Icon(Icons.Filled.CameraAlt, null)
             Spacer(Modifier.width(12.dp))
             Text("Начать распознавание", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.weight(1f))
-            Icon(Icons.Filled.ArrowForwardIos, null)
         }
         Spacer(Modifier.height(16.dp))
     }
@@ -214,8 +200,10 @@ fun CameraRecognitionScreen(navController: NavController) {
     var cameraSelector by remember { mutableStateOf(CameraSelector.DEFAULT_BACK_CAMERA) }
     val isFrontCamera by derivedStateOf { cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA }
 
-    var result by remember { mutableStateOf<HandLandmarkerResult?>(null) }
-    val hasHand by derivedStateOf { result?.landmarks()?.isNotEmpty() == true }
+    var resultState by remember { mutableStateOf<HandLandmarkerResult?>(null) }
+    val hasHand by derivedStateOf { resultState?.landmarks()?.isNotEmpty() == true }
+
+    var lastBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     val previewView = remember {
         PreviewView(context).apply {
@@ -227,45 +215,44 @@ fun CameraRecognitionScreen(navController: NavController) {
         HandLandmarker.createFromOptions(
             context,
             HandLandmarker.HandLandmarkerOptions.builder()
-                .setBaseOptions(BaseOptions.builder().setDelegate(Delegate.CPU).setModelAssetPath("hand_landmarker.task").build())
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                 .setRunningMode(RunningMode.LIVE_STREAM)
-                .setNumHands(1)
-                .setMinHandDetectionConfidence(0.5f)
-                .setMinHandPresenceConfidence(0.5f)
-                .setResultListener { res, _ -> result = res }
-                .setErrorListener { Log.e("MP", it.message ?: "") }
+                .setResultListener { res, _ -> resultState = res }
                 .build()
         )
     }
 
     val videoCapture = remember {
-        val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.HD))
-            .build()
+        val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
         VideoCapture.withOutput(recorder)
     }
-
     var currentRecording by remember { mutableStateOf<Recording?>(null) }
-
-    // Храним последний результат анализа для использования в скриншоте
-    var lastAnalysisResult by remember { mutableStateOf<HandLandmarkerResult?>(null) }
 
     LaunchedEffect(cameraSelector) {
         val cameraProvider = ProcessCameraProvider.getInstance(context).get()
         cameraProvider.unbindAll()
 
-        val preview = Preview.Builder()
-            .setTargetRotation(previewView.display.rotation)
+        val resSelector = ResolutionSelector.Builder()
+            .setResolutionStrategy(ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
             .build()
-            .apply { setSurfaceProvider(previewView.surfaceProvider) }
+
+        val preview = Preview.Builder().setResolutionSelector(resSelector).build().apply { setSurfaceProvider(previewView.surfaceProvider) }
 
         val imageAnalysis = ImageAnalysis.Builder()
+            .setResolutionSelector(resSelector)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setTargetRotation(previewView.display.rotation)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
             .also {
                 it.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
-                    handLandmarker.detectAsync(proxy.toMPImage(), proxy.imageInfo.timestamp)
+                    val bitmap = proxy.toBitmap()
+                    val rotation = proxy.imageInfo.rotationDegrees
+                    val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                    val rotatedBitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+
+                    val mpImage = BitmapImageBuilder(rotatedBitmap).build()
+                    handLandmarker.detectAsync(mpImage, proxy.imageInfo.timestamp)
+                    lastBitmap = rotatedBitmap
                     proxy.close()
                 }
             }
@@ -273,358 +260,191 @@ fun CameraRecognitionScreen(navController: NavController) {
         cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis, videoCapture)
     }
 
-    // Обновляем lastAnalysisResult каждый раз, когда приходит новый результат
-    LaunchedEffect(result) {
-        lastAnalysisResult = result
-    }
-
     var showMenu by remember { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         AndroidView({ previewView }, Modifier.fillMaxSize())
 
+        // ФИНАЛЬНАЯ ОТРИСОВКА С КОРРЕКЦИЕЙ СМЕЩЕНИЯ
         Canvas(Modifier.fillMaxSize()) {
-            result?.let { drawPerfectHand(it, size.width, size.height, isFrontCamera) }
+            val canvasWidth = size.width
+            val canvasHeight = size.height
+
+            drawContext.canvas.nativeCanvas.apply {
+                resultState?.let { res ->
+                    save()
+
+                    // Динамически определяем размеры кадра для точности
+                    val vW = lastBitmap?.width?.toFloat() ?: 720f
+                    val vH = lastBitmap?.height?.toFloat() ?: 1280f
+
+                    // Математика FILL_CENTER
+                    val scale = maxOf(canvasWidth / vW, canvasHeight / vH)
+                    val offsetX = (canvasWidth - vW * scale) / 2f
+                    val offsetY = (canvasHeight - vH * scale) / 2f
+
+                    translate(offsetX, offsetY)
+                    scale(scale, scale)
+
+                    // Рисуем скелет
+                    drawHandSkeleton(this, res, vW, vH, isFrontCamera)
+
+                    restore()
+                }
+            }
         }
 
         IconButton(onClick = { navController.popBackStack() }, Modifier.align(Alignment.TopStart).padding(16.dp)) {
-            Icon(Icons.Filled.ArrowBack, "Назад", tint = Color.White, modifier = Modifier.size(32.dp))
-        }
-
-        IconButton(onClick = {
-            cameraSelector = if (isFrontCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
-        }, Modifier.align(Alignment.TopEnd).padding(16.dp)) {
-            Icon(Icons.Filled.FlipCameraAndroid, "Переключить камеру", tint = Color.White, modifier = Modifier.size(32.dp))
+            Icon(Icons.Filled.ArrowBack, null, tint = Color.White, modifier = Modifier.size(32.dp))
         }
 
         Text(
             text = if (hasHand) "Рука обнаружена" else "Покажите руку",
             color = if (hasHand) Color(0xFF4CAF50) else Color.White,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.ExtraBold,
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 100.dp)
-                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
-                .padding(horizontal = 32.dp, vertical = 16.dp)
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 80.dp)
+                .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(12.dp)).padding(12.dp)
         )
 
         IconButton(
             onClick = { showMenu = !showMenu },
-            modifier = Modifier.align(Alignment.BottomCenter)
-                .padding(32.dp)
-                .size(64.dp)
-                .background(Color(0xFF6C63FF), CircleShape)
+            modifier = Modifier.align(Alignment.BottomCenter).padding(32.dp).size(64.dp).background(Color(0xFF6C63FF), CircleShape)
         ) {
-            Icon(Icons.Filled.MoreVert, contentDescription = "Меню", tint = Color.White, modifier = Modifier.size(40.dp))
+            Icon(Icons.Filled.MoreVert, null, tint = Color.White, modifier = Modifier.size(32.dp))
         }
 
-        DropdownMenu(
-            expanded = showMenu,
-            onDismissRequest = { showMenu = false },
-            modifier = Modifier.background(Color(0xFF2D2D2D))
-        ) {
+        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
             DropdownMenuItem(
-                text = { Text("Сделать скриншот экрана с жестом") },
+                text = { Text("Быстрый скриншот") },
                 onClick = {
                     showMenu = false
-                    captureScreenshotWithSkeleton(context, lastAnalysisResult, previewView, scope, isFrontCamera)
+                    captureScreenshotOptimized(context, lastBitmap, resultState, scope, isFrontCamera)
                 },
-                leadingIcon = { Icon(Icons.Filled.PhotoCamera, null, tint = Color.White) }
+                leadingIcon = { Icon(Icons.Filled.FlashOn, null) }
             )
             DropdownMenuItem(
-                text = { Text("Записать видео экрана с жестом (10 сек)") },
+                text = { Text("Запись видео (10 сек)") },
                 onClick = {
                     showMenu = false
                     toggleVideoRecording(context, videoCapture, scope, currentRecording) { currentRecording = it }
                 },
-                leadingIcon = { Icon(Icons.Filled.Videocam, null, tint = Color.White) }
+                leadingIcon = { Icon(Icons.Filled.Videocam, null) }
             )
         }
     }
 }
 
-// ──────────────────────────────── СКРИНШОТ С РУКОЙ И СКЕЛЕТОМ ────────────────────────────────
+// ──────────────────────────────── ЕДИНАЯ ФУНКЦИЯ ОТРИСОВКИ ────────────────────────────────
 
-private fun captureScreenshotWithSkeleton(
-    context: Context,
-    analysisResult: HandLandmarkerResult?,
-    previewView: PreviewView,
-    scope: CoroutineScope,
-    isFrontCamera: Boolean
+fun drawHandSkeleton(
+    canvas: android.graphics.Canvas,
+    result: HandLandmarkerResult,
+    width: Float,
+    height: Float,
+    isMirror: Boolean
 ) {
-    Log.d("ЛОГ", "Скриншот: начало захвата с наложением скелета")
-
-    val rawBitmap = previewView.bitmap ?: run {
-        Log.d("ЛОГ", "Скриншот: raw bitmap == null — камера не готова")
-        Toast.makeText(context, "Камера ещё не готова, подождите", Toast.LENGTH_SHORT).show()
-        return
-    }
-
-    Log.d("ЛОГ", "Скриншот: raw bitmap получен, размер = ${rawBitmap.width}x${rawBitmap.height}")
-
-    // Копируем bitmap, чтобы можно было рисовать
-    val mutableBitmap = rawBitmap.copy(AndroidBitmap.Config.ARGB_8888, true)
-
-    // Если есть результат анализа — рисуем скелет на bitmap
-    analysisResult?.let { result ->
-        if (result.landmarks().isNotEmpty()) {
-            Log.d("ЛОГ", "Скриншот: найден результат анализа — рисуем скелет на bitmap")
-            drawHandOnBitmap(mutableBitmap, result, isFrontCamera)
-        } else {
-            Log.d("ЛОГ", "Скриншот: рука не обнаружена в текущем кадре")
-        }
-    } ?: run {
-        Log.d("ЛОГ", "Скриншот: анализ ещё не готов (result == null)")
-    }
-
-    scope.launch {
-        val baos = ByteArrayOutputStream()
-        mutableBitmap.compress(AndroidBitmap.CompressFormat.JPEG, 90, baos)
-        val data = baos.toByteArray()
-        baos.close()
-
-        Log.d("ЛОГ", "Скриншот: изображение сжато, размер = ${data.size} байт")
-
-        val userFolder = SupabaseClient.getUserFolder(context)
-        val fileName = "screenshots/${System.currentTimeMillis()}.jpg"
-        val fullPath = "$userFolder/$fileName"
-
-        Log.d("ЛОГ", "Скриншот: путь загрузки = $fullPath")
-
-        try {
-            SupabaseClient.client.storage.from("dactyl_dataset").upload(
-                path = fullPath,
-                data = data,
-                upsert = false
-            )
-            Log.d("ЛОГ", "Скриншот: УСПЕШНО ЗАГРУЖЕН на Supabase!")
-            Toast.makeText(context, "Фото руки со скелетом загружено!", Toast.LENGTH_LONG).show()
-        } catch (e: Exception) {
-            Log.e("ЛОГ", "Скриншот: ОШИБКА загрузки: ${e.message}", e)
-            Toast.makeText(context, "Ошибка загрузки фото: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-
-        // Освобождаем память
-        mutableBitmap.recycle()
-    }
-}
-
-// ──────────────────────────────── РИСОВАНИЕ СКЕЛЕТА НА BITMAP ────────────────────────────────
-
-private fun drawHandOnBitmap(bitmap: AndroidBitmap, result: HandLandmarkerResult, isFrontCamera: Boolean) {
-    val canvas = Canvas(bitmap)
-    val width = bitmap.width.toFloat()
-    val height = bitmap.height.toFloat()
-
-    val connections = listOf(
-        0 to 1, 1 to 2, 2 to 3, 3 to 4,
-        0 to 5, 5 to 6, 6 to 7, 7 to 8,
-        0 to 9, 9 to 10, 10 to 11, 11 to 12,
-        0 to 13, 13 to 14, 14 to 15, 15 to 16,
-        0 to 17, 17 to 18, 18 to 19, 19 to 20,
-        5 to 9, 9 to 13, 13 to 17
-    )
 
     val linePaint = Paint().apply {
-        color = AndroidColor.WHITE
-        strokeWidth = 14f
-        style = Paint.Style.STROKE
-        isAntiAlias = true
-    }
-
-    val circleStrokePaint = Paint().apply {
-        color = AndroidColor.BLACK
+        color = android.graphics.Color.WHITE
         strokeWidth = 6f
-        style = Paint.Style.STROKE
+        isAntiAlias = true
+        strokeCap = Paint.Cap.ROUND
+        setShadowLayer(3f, 0f, 0f, android.graphics.Color.BLACK)
+    }
+    val dotPaint = Paint().apply {
+        color = android.graphics.Color.CYAN
         isAntiAlias = true
     }
-
-    val circleFillPaint = Paint().apply {
-        color = AndroidColor.CYAN
-        style = Paint.Style.FILL
+    val dotOutlinePaint = Paint().apply {
+        color = android.graphics.Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
         isAntiAlias = true
     }
 
     result.landmarks().forEach { landmarks ->
-        val getX = { x: Float -> if (isFrontCamera) (1f - x) * width else x * width }
+        val getX = { x: Float ->
+            if (isMirror) (1f - x) * width else x * width
+        }
         val getY = { y: Float -> y * height }
 
-        connections.forEach { (a, b) ->
-            val p1 = landmarks[a]
-            val p2 = landmarks[b]
-            canvas.drawLine(getX(p1.x()), getY(p1.y()), getX(p2.x()), getY(p2.y()), linePaint)
-        }
-
-        landmarks.forEach { lm ->
-            val x = getX(lm.x())
-            val y = getY(lm.y())
-            canvas.drawCircle(x, y, 23f, circleStrokePaint)
-            canvas.drawCircle(x, y, 20f, circleFillPaint)
-        }
-    }
-}
-
-// ──────────────────────────────── ЗАПИСЬ ВИДЕО (ПОКА БЕЗ ИЗМЕНЕНИЙ) ────────────────────────────────
-
-private fun toggleVideoRecording(
-    context: Context,
-    videoCapture: VideoCapture<Recorder>,
-    scope: CoroutineScope,
-    currentRecording: Recording?,
-    onRecordingChange: (Recording?) -> Unit
-) {
-    Log.d("ЛОГ", "Видео: начало")
-
-    if (currentRecording != null) {
-        currentRecording.stop()
-        onRecordingChange(null)
-        Log.d("ЛОГ", "Видео: остановлено вручную")
-        return
-    }
-
-    val file = File(context.externalCacheDir, "gesture_${System.currentTimeMillis()}.mp4")
-    val outputOptions = FileOutputOptions.Builder(file).build()
-
-    Log.d("ЛОГ", "Видео: файл = ${file.absolutePath}")
-
-    val recording = videoCapture.output
-        .prepareRecording(context, outputOptions)
-        .start(ContextCompat.getMainExecutor(context)) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> {
-                    Log.d("ЛОГ", "Видео: запись началась")
-                    Toast.makeText(context, "Запись началась (10 сек)", Toast.LENGTH_SHORT).show()
-                }
-                is VideoRecordEvent.Finalize -> {
-                    if (!event.hasError()) {
-                        Log.d("ЛОГ", "Видео: запись завершена успешно")
-                        scope.launch {
-                            uploadVideoToSupabase(file, context)
-                        }
-                    } else {
-                        Log.e("ЛОГ", "Видео: ошибка записи: ${event.error}")
-                        Toast.makeText(context, "Ошибка записи видео", Toast.LENGTH_LONG).show()
-                    }
-                    onRecordingChange(null)
-                }
+        HAND_CONNECTIONS.forEach { (a, b) ->
+            if (a < landmarks.size && b < landmarks.size) {
+                val p1 = landmarks[a]
+                val p2 = landmarks[b]
+                canvas.drawLine(getX(p1.x()), getY(p1.y()), getX(p2.x()), getY(p2.y()), linePaint)
             }
         }
 
-    onRecordingChange(recording)
-
-    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-        recording.stop()
-        Log.d("ЛОГ", "Видео: автоостановка через 10 секунд")
-    }, 10000)
-}
-
-private suspend fun uploadVideoToSupabase(file: File, context: Context) {
-    Log.d("ЛОГ", "Видео загрузка: начало")
-
-    val data = file.readBytes()
-    Log.d("ЛОГ", "Видео загрузка: файл прочитан, размер = ${data.size} байт")
-
-    val userFolder = SupabaseClient.getUserFolder(context)
-    val fileName = "videos/${file.name}"
-    val fullPath = "$userFolder/$fileName"
-
-    Log.d("ЛОГ", "Видео загрузка: путь = $fullPath")
-
-    try {
-        SupabaseClient.client.storage.from("dactyl_dataset").upload(
-            path = fullPath,
-            data = data,
-            upsert = false
-        )
-        Log.d("ЛОГ", "Видео загрузка: УСПЕШНО ЗАГРУЖЕНО!")
-        Toast.makeText(context, "Видео с жестом и скелетом загружено!", Toast.LENGTH_LONG).show()
-        file.delete()
-    } catch (e: Exception) {
-        Log.e("ЛОГ", "Видео загрузка: ОШИБКА: ${e.message}", e)
-        Toast.makeText(context, "Ошибка загрузки видео: ${e.message}", Toast.LENGTH_LONG).show()
+        landmarks.forEach { pt ->
+            val cx = getX(pt.x())
+            val cy = getY(pt.y())
+            canvas.drawCircle(cx, cy, 8f, dotPaint)
+            canvas.drawCircle(cx, cy, 8f, dotOutlinePaint)
+        }
     }
 }
 
-// ──────────────────────────────── ОСТАЛЬНЫЕ ФУНКЦИИ ────────────────────────────────
+// ──────────────────────────────── ЛОГИКА ЗАГРУЗКИ ────────────────────────────────
+
+private fun captureScreenshotOptimized(
+    context: Context,
+    bitmap: Bitmap?,
+    result: HandLandmarkerResult?,
+    scope: CoroutineScope,
+    isMirror: Boolean
+) {
+    if (bitmap == null || result == null || result.landmarks().isEmpty()) {
+        Toast.makeText(context, "Кадр не готов", Toast.LENGTH_SHORT).show()
+        return
+    }
+
+    scope.launch(Dispatchers.Default) {
+        val mutableBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = android.graphics.Canvas(mutableBitmap)
+
+        // Для фото isMirror всегда false, так как Bitmap уже корректно повернут анализатором
+        drawHandSkeleton(canvas, result, mutableBitmap.width.toFloat(), mutableBitmap.height.toFloat(), false)
+
+        val baos = ByteArrayOutputStream()
+        mutableBitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos)
+        val data = baos.toByteArray()
+        mutableBitmap.recycle()
+
+        withContext(Dispatchers.IO) {
+            try {
+                val userFolder = SupabaseClient.getUserFolder(context)
+                val path = "$userFolder/screenshots/${System.currentTimeMillis()}.jpg"
+                SupabaseClient.client.storage.from("dactyl_dataset").upload(path, data)
+                withContext(Dispatchers.Main) { Toast.makeText(context, "Отправлено!", Toast.LENGTH_SHORT).show() }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { Log.e("LOG", "Upload failed: ${e.message}") }
+            }
+        }
+    }
+}
+
+private fun toggleVideoRecording(context: Context, videoCapture: VideoCapture<Recorder>, scope: CoroutineScope, current: Recording?, onRecord: (Recording?) -> Unit) {
+    if (current != null) { current.stop(); onRecord(null); return }
+
+    val file = File(context.externalCacheDir, "${System.currentTimeMillis()}.mp4")
+    val recording = videoCapture.output.prepareRecording(context, FileOutputOptions.Builder(file).build())
+        .start(ContextCompat.getMainExecutor(context)) { event ->
+            if (event is VideoRecordEvent.Finalize && !event.hasError()) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val userFolder = SupabaseClient.getUserFolder(context)
+                        SupabaseClient.client.storage.from("dactyl_dataset").upload("$userFolder/videos/${file.name}", file.readBytes())
+                        file.delete()
+                    } catch (e: Exception) { Log.e("LOG", "Video error: ${e.message}") }
+                }
+            }
+        }
+    onRecord(recording)
+    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ recording.stop(); onRecord(null) }, 10000)
+}
 
 fun openWebPage(context: Context, url: String) {
-    val webpage: Uri = Uri.parse(url)
-    val intent = Intent(Intent.ACTION_VIEW, webpage)
-    if (intent.resolveActivity(context.packageManager) != null) {
-        context.startActivity(intent)
-    }
-}
-
-fun DrawScope.drawPerfectHand(
-    result: HandLandmarkerResult,
-    viewWidth: Float,
-    viewHeight: Float,
-    isFrontCamera: Boolean
-) {
-    if (result.landmarks().isEmpty()) return
-
-    val connections = listOf(
-        0 to 1, 1 to 2, 2 to 3, 3 to 4,
-        0 to 5, 5 to 6, 6 to 7, 7 to 8,
-        0 to 9, 9 to 10, 10 to 11, 11 to 12,
-        0 to 13, 13 to 14, 14 to 15, 15 to 16,
-        0 to 17, 17 to 18, 18 to 19, 19 to 20,
-        5 to 9, 9 to 13, 13 to 17
-    )
-
-    result.landmarks().forEach { landmarks ->
-        val getX = { x: Float -> if (isFrontCamera) (1f - x) * viewWidth else x * viewWidth }
-        val getY = { y: Float -> y * viewHeight }
-
-        connections.forEach { (a, b) ->
-            val p1 = landmarks[a]
-            val p2 = landmarks[b]
-            drawLine(Color.White, Offset(getX(p1.x()), getY(p1.y())), Offset(getX(p2.x()), getY(p2.y())), strokeWidth = 14f)
-        }
-
-        landmarks.forEach { lm ->
-            val x = getX(lm.x())
-            val y = getY(lm.y())
-            drawCircle(Color.Black, radius = 23f, center = Offset(x, y), style = Stroke(6f))
-            drawCircle(Color.Cyan, radius = 20f, center = Offset(x, y))
-        }
-    }
-}
-
-@SuppressLint("UnsafeOptInUsageError")
-private fun ImageProxy.toMPImage(): MPImage {
-    val bitmap = toBitmapRotated()
-    return BitmapImageBuilder(bitmap).build()
-}
-
-private fun ImageProxy.toBitmapRotated(): AndroidBitmap {
-    val sourceBitmap = toBitmapFixed()
-    if (this.imageInfo.rotationDegrees == 0) return sourceBitmap
-
-    val matrix = android.graphics.Matrix().apply {
-        postRotate(this@toBitmapRotated.imageInfo.rotationDegrees.toFloat())
-    }
-    return AndroidBitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, matrix, true).also {
-        sourceBitmap.recycle()
-    }
-}
-
-private fun ImageProxy.toBitmapFixed(): AndroidBitmap {
-    val yBuffer = planes[0].buffer
-    val uBuffer = planes[1].buffer
-    val vBuffer = planes[2].buffer
-
-    val ySize = yBuffer.remaining()
-    val uSize = uBuffer.remaining()
-    val vSize = vBuffer.remaining()
-
-    val nv21 = ByteArray(ySize + uSize + vSize)
-    yBuffer.get(nv21, 0, ySize)
-    vBuffer.get(nv21, ySize, vSize)
-    uBuffer.get(nv21, ySize + vSize, uSize)
-
-    val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-    val out = ByteArrayOutputStream()
-    yuvImage.compressToJpeg(Rect(0, 0, width, height), 100, out)
-    val imageBytes = out.toByteArray()
-    return android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
 }
