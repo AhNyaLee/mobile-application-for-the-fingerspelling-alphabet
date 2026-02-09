@@ -55,15 +55,14 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import io.github.jan.supabase.storage.storage
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
 
 // ──────────────────────────────── КОНСТАНТЫ ────────────────────────────────
+
+private const val TAG = "DACTYL_LOG"
 
 object Destinations {
     const val HOME_SCREEN = "home"
@@ -86,6 +85,7 @@ val HAND_CONNECTIONS = listOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Log.d(TAG, "Приложение запущено")
         enableEdgeToEdge()
         setContent {
             DiplomTheme {
@@ -110,6 +110,7 @@ fun MainApp() {
 fun DactylRecognitionScreen(navController: NavController) {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        Log.d(TAG, "Разрешение на камеру получено: $granted")
         if (granted) navController.navigate(Destinations.CAMERA_SCREEN)
     }
 
@@ -205,6 +206,9 @@ fun CameraRecognitionScreen(navController: NavController) {
 
     var lastBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
+    var isRecording by remember { mutableStateOf(false) }
+    var recordingStatusText by remember { mutableStateOf("") }
+
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
@@ -223,12 +227,14 @@ fun CameraRecognitionScreen(navController: NavController) {
     }
 
     val videoCapture = remember {
-        val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
+        val recorder = Recorder.Builder()
+            .setQualitySelector(QualitySelector.from(Quality.HD))
+            .build()
         VideoCapture.withOutput(recorder)
     }
-    var currentRecording by remember { mutableStateOf<Recording?>(null) }
 
     LaunchedEffect(cameraSelector) {
+        Log.d(TAG, "Инициализация камеры. Фронтальная: $isFrontCamera")
         val cameraProvider = ProcessCameraProvider.getInstance(context).get()
         cameraProvider.unbindAll()
 
@@ -257,7 +263,12 @@ fun CameraRecognitionScreen(navController: NavController) {
                 }
             }
 
-        cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis, videoCapture)
+        try {
+            cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis, videoCapture)
+            Log.d(TAG, "Камера успешно привязана")
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка привязки камеры: ${e.message}")
+        }
     }
 
     var showMenu by remember { mutableStateOf(false) }
@@ -265,30 +276,20 @@ fun CameraRecognitionScreen(navController: NavController) {
     Box(Modifier.fillMaxSize()) {
         AndroidView({ previewView }, Modifier.fillMaxSize())
 
-        // ФИНАЛЬНАЯ ОТРИСОВКА С КОРРЕКЦИЕЙ СМЕЩЕНИЯ
         Canvas(Modifier.fillMaxSize()) {
             val canvasWidth = size.width
             val canvasHeight = size.height
-
             drawContext.canvas.nativeCanvas.apply {
                 resultState?.let { res ->
                     save()
-
-                    // Динамически определяем размеры кадра для точности
                     val vW = lastBitmap?.width?.toFloat() ?: 720f
                     val vH = lastBitmap?.height?.toFloat() ?: 1280f
-
-                    // Математика FILL_CENTER
                     val scale = maxOf(canvasWidth / vW, canvasHeight / vH)
                     val offsetX = (canvasWidth - vW * scale) / 2f
                     val offsetY = (canvasHeight - vH * scale) / 2f
-
                     translate(offsetX, offsetY)
                     scale(scale, scale)
-
-                    // Рисуем скелет
                     drawHandSkeleton(this, res, vW, vH, isFrontCamera)
-
                     restore()
                 }
             }
@@ -298,20 +299,30 @@ fun CameraRecognitionScreen(navController: NavController) {
             Icon(Icons.Filled.ArrowBack, null, tint = Color.White, modifier = Modifier.size(32.dp))
         }
 
-        Text(
-            text = if (hasHand) "Рука обнаружена" else "Покажите руку",
-            color = if (hasHand) Color(0xFF4CAF50) else Color.White,
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 80.dp)
-                .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(12.dp)).padding(12.dp)
-        )
+        IconButton(
+            onClick = { cameraSelector = if (isFrontCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA },
+            modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
+        ) {
+            Icon(Icons.Filled.FlipCameraAndroid, null, tint = Color.White, modifier = Modifier.size(32.dp))
+        }
+
+        Column(Modifier.align(Alignment.TopCenter).padding(top = 80.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            if (recordingStatusText.isNotEmpty()) {
+                Surface(color = Color.Red.copy(alpha = 0.8f), shape = RoundedCornerShape(8.dp)) {
+                    Text(recordingStatusText, color = Color.White, modifier = Modifier.padding(8.dp), fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            Surface(color = Color.Black.copy(alpha = 0.5f), shape = RoundedCornerShape(12.dp)) {
+                Text(if (hasHand) "Рука обнаружена" else "Покажите руку", color = if (hasHand) Color(0xFF4CAF50) else Color.White, modifier = Modifier.padding(12.dp), fontSize = 20.sp)
+            }
+        }
 
         IconButton(
-            onClick = { showMenu = !showMenu },
-            modifier = Modifier.align(Alignment.BottomCenter).padding(32.dp).size(64.dp).background(Color(0xFF6C63FF), CircleShape)
+            onClick = { if (!isRecording) showMenu = !showMenu },
+            modifier = Modifier.align(Alignment.BottomCenter).padding(32.dp).size(64.dp).background(if(isRecording) Color.Gray else Color(0xFF6C63FF), CircleShape)
         ) {
-            Icon(Icons.Filled.MoreVert, null, tint = Color.White, modifier = Modifier.size(32.dp))
+            Icon(if(isRecording) Icons.Filled.LockClock else Icons.Filled.MoreVert, null, tint = Color.White, modifier = Modifier.size(32.dp))
         }
 
         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
@@ -319,15 +330,20 @@ fun CameraRecognitionScreen(navController: NavController) {
                 text = { Text("Быстрый скриншот") },
                 onClick = {
                     showMenu = false
+                    Log.d(TAG, "Нажата кнопка скриншота")
                     captureScreenshotOptimized(context, lastBitmap, resultState, scope, isFrontCamera)
                 },
                 leadingIcon = { Icon(Icons.Filled.FlashOn, null) }
             )
             DropdownMenuItem(
-                text = { Text("Запись видео (10 сек)") },
+                text = { Text("Записать 5 сек видео") },
                 onClick = {
                     showMenu = false
-                    toggleVideoRecording(context, videoCapture, scope, currentRecording) { currentRecording = it }
+                    isRecording = true
+                    Log.d(TAG, "Нажата кнопка записи видео")
+                    startFiveSecondVideo(context, videoCapture, scope, onStatusChange = { recordingStatusText = it }) {
+                        isRecording = false
+                    }
                 },
                 leadingIcon = { Icon(Icons.Filled.Videocam, null) }
             )
@@ -335,116 +351,144 @@ fun CameraRecognitionScreen(navController: NavController) {
     }
 }
 
-// ──────────────────────────────── ЕДИНАЯ ФУНКЦИЯ ОТРИСОВКИ ────────────────────────────────
+// ──────────────────────────────── ЛОГИКА ВИДЕО 5 СЕКУНД ────────────────────────────────
 
-fun drawHandSkeleton(
-    canvas: android.graphics.Canvas,
-    result: HandLandmarkerResult,
-    width: Float,
-    height: Float,
-    isMirror: Boolean
+private fun startFiveSecondVideo(
+    context: Context,
+    videoCapture: VideoCapture<Recorder>,
+    scope: CoroutineScope,
+    onStatusChange: (String) -> Unit,
+    onFinished: () -> Unit
 ) {
+    val file = File(context.externalCacheDir, "video_${System.currentTimeMillis()}.mp4")
+    Log.d(TAG, "Начало подготовки записи видео. Путь: ${file.absolutePath}")
 
-    val linePaint = Paint().apply {
-        color = android.graphics.Color.WHITE
-        strokeWidth = 6f
-        isAntiAlias = true
-        strokeCap = Paint.Cap.ROUND
-        setShadowLayer(3f, 0f, 0f, android.graphics.Color.BLACK)
-    }
-    val dotPaint = Paint().apply {
-        color = android.graphics.Color.CYAN
-        isAntiAlias = true
-    }
-    val dotOutlinePaint = Paint().apply {
-        color = android.graphics.Color.BLACK
-        style = Paint.Style.STROKE
-        strokeWidth = 2f
-        isAntiAlias = true
-    }
+    val recording = videoCapture.output.prepareRecording(context, FileOutputOptions.Builder(file).build())
+        .start(ContextCompat.getMainExecutor(context)) { event ->
+            when (event) {
+                is VideoRecordEvent.Start -> {
+                    Log.d(TAG, "Запись видео ФИЗИЧЕСКИ началась")
+                }
+                is VideoRecordEvent.Finalize -> {
+                    Log.d(TAG, "Запись видео завершена. Ошибка: ${event.hasError()}")
+                    if (!event.hasError()) {
+                        onStatusChange("Загрузка видео...")
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                val userFolder = try { SupabaseClient.getUserFolder(context) } catch(e: Exception) { "unknown_user" }
+                                val remotePath = "$userFolder/videos/${file.name}"
+                                Log.d(TAG, "Попытка загрузки видео в Supabase. Путь: $remotePath")
 
-    result.landmarks().forEach { landmarks ->
-        val getX = { x: Float ->
-            if (isMirror) (1f - x) * width else x * width
-        }
-        val getY = { y: Float -> y * height }
+                                val bytes = file.readBytes()
+                                Log.d(TAG, "Размер видео файла для отправки: ${bytes.size} байт")
 
-        HAND_CONNECTIONS.forEach { (a, b) ->
-            if (a < landmarks.size && b < landmarks.size) {
-                val p1 = landmarks[a]
-                val p2 = landmarks[b]
-                canvas.drawLine(getX(p1.x()), getY(p1.y()), getX(p2.x()), getY(p2.y()), linePaint)
+                                SupabaseClient.client.storage.from("dactyl_dataset").upload(
+                                    path = remotePath,
+                                    data = bytes,
+                                    upsert = true
+                                )
+                                Log.d(TAG, "Видео УСПЕШНО загружено на сервер")
+
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(context, "Видео отправлено!", Toast.LENGTH_LONG).show()
+                                    onStatusChange("Готово!")
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "КРИТИЧЕСКАЯ ОШИБКА ЗАГРУЗКИ ВИДЕО: ${e.message}")
+                                e.printStackTrace()
+                                withContext(Dispatchers.Main) { onStatusChange("Ошибка загрузки") }
+                            } finally {
+                                if (file.exists()) {
+                                    val deleted = file.delete()
+                                    Log.d(TAG, "Временный файл видео удален: $deleted")
+                                }
+                                delay(2000)
+                                withContext(Dispatchers.Main) {
+                                    onStatusChange("")
+                                    onFinished()
+                                }
+                            }
+                        }
+                    } else {
+                        Log.e(TAG, "Ошибка записи CameraX: ${event.error}")
+                        onStatusChange("Ошибка записи")
+                        onFinished()
+                    }
+                }
             }
         }
 
+    scope.launch {
+        onStatusChange("Запись: 5 сек")
+        delay(5000)
+        Log.d(TAG, "Остановка записи по таймеру")
+        recording.stop()
+    }
+}
+
+// ──────────────────────────────── ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ────────────────────────────────
+
+fun drawHandSkeleton(canvas: android.graphics.Canvas, result: HandLandmarkerResult, width: Float, height: Float, isMirror: Boolean) {
+    val linePaint = Paint().apply { color = android.graphics.Color.WHITE; strokeWidth = 6f; isAntiAlias = true; strokeCap = Paint.Cap.ROUND; setShadowLayer(3f, 0f, 0f, android.graphics.Color.BLACK) }
+    val dotPaint = Paint().apply { color = android.graphics.Color.CYAN; isAntiAlias = true }
+    val dotOutlinePaint = Paint().apply { color = android.graphics.Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 2f; isAntiAlias = true }
+
+    result.landmarks().forEach { landmarks ->
+        val getX = { x: Float -> if (isMirror) (1f - x) * width else x * width }
+        val getY = { y: Float -> y * height }
+        HAND_CONNECTIONS.forEach { (a, b) ->
+            if (a < landmarks.size && b < landmarks.size) {
+                val p1 = landmarks[a]; val p2 = landmarks[b]
+                canvas.drawLine(getX(p1.x()), getY(p1.y()), getX(p2.x()), getY(p2.y()), linePaint)
+            }
+        }
         landmarks.forEach { pt ->
-            val cx = getX(pt.x())
-            val cy = getY(pt.y())
+            val cx = getX(pt.x()); val cy = getY(pt.y())
             canvas.drawCircle(cx, cy, 8f, dotPaint)
             canvas.drawCircle(cx, cy, 8f, dotOutlinePaint)
         }
     }
 }
 
-// ──────────────────────────────── ЛОГИКА ЗАГРУЗКИ ────────────────────────────────
-
-private fun captureScreenshotOptimized(
-    context: Context,
-    bitmap: Bitmap?,
-    result: HandLandmarkerResult?,
-    scope: CoroutineScope,
-    isMirror: Boolean
-) {
+private fun captureScreenshotOptimized(context: Context, bitmap: Bitmap?, result: HandLandmarkerResult?, scope: CoroutineScope, isMirror: Boolean) {
     if (bitmap == null || result == null || result.landmarks().isEmpty()) {
+        Log.w(TAG, "Скриншот невозможен: нет битмапа или руки в кадре")
         Toast.makeText(context, "Кадр не готов", Toast.LENGTH_SHORT).show()
         return
     }
 
     scope.launch(Dispatchers.Default) {
+        Log.d(TAG, "Начало обработки скриншота...")
         val mutableBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = android.graphics.Canvas(mutableBitmap)
-
-        // Для фото isMirror всегда false, так как Bitmap уже корректно повернут анализатором
         drawHandSkeleton(canvas, result, mutableBitmap.width.toFloat(), mutableBitmap.height.toFloat(), false)
 
         val baos = ByteArrayOutputStream()
         mutableBitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos)
         val data = baos.toByteArray()
         mutableBitmap.recycle()
+        Log.d(TAG, "Скриншот сжат. Размер: ${data.size} байт")
 
         withContext(Dispatchers.IO) {
             try {
-                val userFolder = SupabaseClient.getUserFolder(context)
-                val path = "$userFolder/screenshots/${System.currentTimeMillis()}.jpg"
-                SupabaseClient.client.storage.from("dactyl_dataset").upload(path, data)
-                withContext(Dispatchers.Main) { Toast.makeText(context, "Отправлено!", Toast.LENGTH_SHORT).show() }
+                val userFolder = try { SupabaseClient.getUserFolder(context) } catch(e: Exception) { "unknown_user" }
+                val remotePath = "$userFolder/screenshots/${System.currentTimeMillis()}.jpg"
+                Log.d(TAG, "Отправка скриншота в Supabase: $remotePath")
+
+                SupabaseClient.client.storage.from("dactyl_dataset").upload(
+                    path = remotePath,
+                    data = data,
+                    upsert = true
+                )
+
+                Log.d(TAG, "Скриншот УСПЕШНО загружен")
+                withContext(Dispatchers.Main) { Toast.makeText(context, "Фото отправлено!", Toast.LENGTH_SHORT).show() }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { Log.e("LOG", "Upload failed: ${e.message}") }
+                Log.e(TAG, "ОШИБКА ЗАГРУЗКИ СКРИНШОТА: ${e.message}")
+                e.printStackTrace()
             }
         }
     }
 }
 
-private fun toggleVideoRecording(context: Context, videoCapture: VideoCapture<Recorder>, scope: CoroutineScope, current: Recording?, onRecord: (Recording?) -> Unit) {
-    if (current != null) { current.stop(); onRecord(null); return }
-
-    val file = File(context.externalCacheDir, "${System.currentTimeMillis()}.mp4")
-    val recording = videoCapture.output.prepareRecording(context, FileOutputOptions.Builder(file).build())
-        .start(ContextCompat.getMainExecutor(context)) { event ->
-            if (event is VideoRecordEvent.Finalize && !event.hasError()) {
-                scope.launch(Dispatchers.IO) {
-                    try {
-                        val userFolder = SupabaseClient.getUserFolder(context)
-                        SupabaseClient.client.storage.from("dactyl_dataset").upload("$userFolder/videos/${file.name}", file.readBytes())
-                        file.delete()
-                    } catch (e: Exception) { Log.e("LOG", "Video error: ${e.message}") }
-                }
-            }
-        }
-    onRecord(recording)
-    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ recording.stop(); onRecord(null) }, 10000)
-}
-
-fun openWebPage(context: Context, url: String) {
-    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-}
+fun openWebPage(context: Context, url: String) { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
