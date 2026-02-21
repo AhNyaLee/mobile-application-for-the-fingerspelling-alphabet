@@ -265,7 +265,6 @@ fun CameraRecognitionScreen(navController: NavController) {
                         try {
                             val canvas = surface.lockHardwareCanvas()
                             lastBitmap?.let { bmp ->
-                                // 🔥 ТОЧНОЕ ПОЗИЦИОНИРОВАНИЕ НА ВИДЕО
                                 val videoW = 720f
                                 val videoH = 1280f
                                 val bmpW = bmp.width.toFloat()
@@ -276,13 +275,17 @@ fun CameraRecognitionScreen(navController: NavController) {
                                 val dy = (videoH - bmpH * scale) / 2f
 
                                 val matrix = Matrix()
+                                // Если фронталка - отзеркаливаем само изображение
+                                if (isFrontCamera) {
+                                    matrix.postScale(-1f, 1f, bmpW / 2f, bmpH / 2f)
+                                }
                                 matrix.postScale(scale, scale)
                                 matrix.postTranslate(dx, dy)
 
                                 canvas.drawColor(android.graphics.Color.BLACK)
                                 canvas.drawBitmap(bmp, matrix, null)
 
-                                // Рисуем скелет поверх с тем же смещением
+                                // Рисуем скелет
                                 canvas.save()
                                 canvas.translate(dx, dy)
                                 canvas.scale(scale, scale)
@@ -378,17 +381,19 @@ fun drawHandSkeleton(canvas: android.graphics.Canvas, result: HandLandmarkerResu
     val dotOutlinePaint = Paint().apply { color = android.graphics.Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 2f; isAntiAlias = true }
 
     result.landmarks().forEach { landmarks ->
+        // Исправленный метод получения X: MediaPipe дает нормализованные координаты 0..1 относительно ИСХОДНОГО кадра
+        // При отрисовке на ПРЕВЬЮ или СКРИНШОТЕ, если камера фронтальная, мы зеркалим координаты
         val getX = { x: Float -> if (isMirror) (1f - x) * width else x * width }
-        val getY = { y: Float -> y * width * (height/width) } // Исправленная проекция
+        val getY = { y: Float -> y * height }
 
         HAND_CONNECTIONS.forEach { (a, b) ->
             if (a < landmarks.size && b < landmarks.size) {
-                canvas.drawLine(getX(landmarks[a].x()), landmarks[a].y() * height, getX(landmarks[b].x()), landmarks[b].y() * height, linePaint)
+                canvas.drawLine(getX(landmarks[a].x()), getY(landmarks[a].y()), getX(landmarks[b].x()), getY(landmarks[b].y()), linePaint)
             }
         }
         landmarks.forEach { pt ->
             val cx = getX(pt.x())
-            val cy = pt.y() * height
+            val cy = getY(pt.y())
             canvas.drawCircle(cx, cy, 8f, dotPaint)
             canvas.drawCircle(cx, cy, 8f, dotOutlinePaint)
         }
@@ -398,20 +403,40 @@ fun drawHandSkeleton(canvas: android.graphics.Canvas, result: HandLandmarkerResu
 private fun captureScreenshotOptimized(context: Context, bitmap: Bitmap?, result: HandLandmarkerResult?, scope: CoroutineScope, isMirror: Boolean) {
     if (bitmap == null || result == null || result.landmarks().isEmpty()) return
     scope.launch(Dispatchers.Default) {
+        // Создаем копию битмапа
         val mutableBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = android.graphics.Canvas(mutableBitmap)
-        drawHandSkeleton(canvas, result, mutableBitmap.width.toFloat(), mutableBitmap.height.toFloat(), isMirror)
-        val baos = ByteArrayOutputStream()
-        mutableBitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
-        val data = baos.toByteArray()
-        withContext(Dispatchers.IO) {
-            try {
-                val userFolder = try { SupabaseClient.getUserFolder(context) } catch (e: Exception) { "unknown" }
-                val remotePath = "$userFolder/screenshots/${System.currentTimeMillis()}.jpg"
-                SupabaseClient.client.storage.from("dactyl_dataset").upload(remotePath, data, upsert = true)
-                withContext(Dispatchers.Main) { Toast.makeText(context, "Фото отправлено!", Toast.LENGTH_SHORT).show() }
-            } catch (e: Exception) { }
+
+        // Если фронталка - зеркалим само изображение перед отрисовкой скелета
+        if (isMirror) {
+            val matrix = Matrix()
+            matrix.postScale(-1f, 1f, mutableBitmap.width / 2f, mutableBitmap.height / 2f)
+            val mirroredBitmap = Bitmap.createBitmap(mutableBitmap, 0, 0, mutableBitmap.width, mutableBitmap.height, matrix, true)
+            val mirroredCanvas = android.graphics.Canvas(mirroredBitmap)
+            drawHandSkeleton(mirroredCanvas, result, mirroredBitmap.width.toFloat(), mirroredBitmap.height.toFloat(), isMirror)
+
+            val baos = ByteArrayOutputStream()
+            mirroredBitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+            uploadData(context, baos.toByteArray())
+            mirroredBitmap.recycle()
+        } else {
+            drawHandSkeleton(canvas, result, mutableBitmap.width.toFloat(), mutableBitmap.height.toFloat(), isMirror)
+            val baos = ByteArrayOutputStream()
+            mutableBitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+            uploadData(context, baos.toByteArray())
         }
+        mutableBitmap.recycle()
+    }
+}
+
+private suspend fun uploadData(context: Context, data: ByteArray) {
+    withContext(Dispatchers.IO) {
+        try {
+            val userFolder = try { SupabaseClient.getUserFolder(context) } catch (e: Exception) { "unknown" }
+            val remotePath = "$userFolder/screenshots/${System.currentTimeMillis()}.jpg"
+            SupabaseClient.client.storage.from("dactyl_dataset").upload(remotePath, data, upsert = true)
+            withContext(Dispatchers.Main) { Toast.makeText(context, "Фото отправлено!", Toast.LENGTH_SHORT).show() }
+        } catch (e: Exception) { Log.e(TAG, "Upload fail: ${e.message}") }
     }
 }
 
