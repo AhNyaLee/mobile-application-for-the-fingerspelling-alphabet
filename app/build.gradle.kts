@@ -40,7 +40,7 @@ android {
 }
 
 dependencies {
-    val cameraXVersion = "1.3.1"
+    val cameraXVersion = "1.5.0"
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
@@ -56,7 +56,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraXVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-view:$cameraXVersion")
-
+    implementation("androidx.camera:camera-effects:1.5.0")
     // --- MediaPipe Dependency ADDED HERE ---
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
     // ----------------------------------------
