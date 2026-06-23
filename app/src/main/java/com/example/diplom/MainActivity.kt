@@ -9,7 +9,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.util.Size
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -38,7 +37,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -56,11 +54,9 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
-import kotlinx.coroutines.*
-import java.io.File
 import java.util.concurrent.Executors
 
-private const val TAG = "ЛОГ 10"
+private const val TAG_LOG = "ЛогАзбука"
 
 object Destinations {
     const val HOME_SCREEN = "home"
@@ -127,8 +123,8 @@ fun DactylRecognitionScreen(navController: NavController) {
                 listOf(
                     UsageStep(1, "Нажмите «Начать распознавание»"),
                     UsageStep(2, "Разрешите доступ к камере"),
-                    UsageStep(3, "Покажите руку в кадре"),
-                    UsageStep(4, "Текст появится в большом окне снизу")
+                    UsageStep(3, "Покажите руку и удерживайте жест 3 сек."),
+                    UsageStep(4, "Текст появится в окне снизу")
                 ).forEachIndexed { i, step ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(28.dp).clip(CircleShape).background(Color(0xFF6C63FF)), Alignment.Center) {
@@ -146,8 +142,7 @@ fun DactylRecognitionScreen(navController: NavController) {
             onClick = { openWebPage(context, "http://www.nisor.ru/french/culture/1.html") },
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(2.dp, Color(0xFF6C63FF)),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF6C63FF))
+            shape = RoundedCornerShape(16.dp)
         ) {
             Icon(Icons.Filled.Info, null, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
@@ -178,6 +173,7 @@ fun DactylRecognitionScreen(navController: NavController) {
 fun CameraRecognitionScreen(navController: NavController) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
 
     var cameraSelector by remember { mutableStateOf(CameraSelector.DEFAULT_BACK_CAMERA) }
     val isFrontCamera by derivedStateOf { cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA }
@@ -185,20 +181,30 @@ fun CameraRecognitionScreen(navController: NavController) {
     val hasHand by derivedStateOf { resultState?.landmarks()?.isNotEmpty() == true }
     var lastBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
-    // Состояние распознанного текста
+    //  накопление текста
     var recognizedText by remember { mutableStateOf("") }
-    // Состояние скролла
     val scrollState = rememberScrollState()
+
+    //  3-х секундная задержка
+    var currentCandidate by remember { mutableStateOf("") }
+    var candidateStartTime by remember { mutableLongStateOf(0L) }
+    var analysisProgress by remember { mutableFloatStateOf(0f) }
 
     val previewView = remember { PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER } }
 
     val handLandmarker = remember {
-        HandLandmarker.createFromOptions(context, HandLandmarker.HandLandmarkerOptions.builder()
-            .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
-            .setRunningMode(RunningMode.LIVE_STREAM)
-            .setResultListener { res, _ ->
-                resultState = res
-            }.build())
+        try {
+            HandLandmarker.createFromOptions(context, HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
+                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setResultListener { res, _ -> resultState = res }
+                .build())
+        } catch (e: Exception) { Log.e(TAG_LOG, "E HandLandmarker: ${e.message}"); null }
+    }
+
+    // Инициализация классификатора
+    val gestureClassifier = remember {
+        try { SignClassifier(context) } catch (e: Exception) { Log.e(TAG_LOG, "Error SignClassifier: ${e.message}"); null }
     }
 
     LaunchedEffect(cameraSelector) {
@@ -206,32 +212,64 @@ fun CameraRecognitionScreen(navController: NavController) {
         cameraProvider.unbindAll()
         val resSelector = ResolutionSelector.Builder()
             .setResolutionStrategy(ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
+
         val preview = Preview.Builder().setResolutionSelector(resSelector).build().apply { setSurfaceProvider(previewView.surfaceProvider) }
         val imageAnalysis = ImageAnalysis.Builder()
             .setResolutionSelector(resSelector)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build()
-            .also { it.setAnalyzer(Executors.newSingleThreadExecutor()) { proxy ->
-                val bitmap = proxy.toBitmap()
-                val rotation = proxy.imageInfo.rotationDegrees
-                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                val rotatedBitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                handLandmarker.detectAsync(BitmapImageBuilder(rotatedBitmap).build(), proxy.imageInfo.timestamp)
-                lastBitmap = rotatedBitmap
-                proxy.close()
-            }}
+            .also { analysis ->
+                analysis.setAnalyzer(cameraExecutor) { proxy ->
+                    try {
+                        val bitmap = proxy.toBitmap()
+                        val matrix = Matrix().apply { postRotate(proxy.imageInfo.rotationDegrees.toFloat()) }
+                        val rotatedBitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+
+                        handLandmarker?.detectAsync(BitmapImageBuilder(rotatedBitmap).build(), proxy.imageInfo.timestamp)
+
+                        if (hasHand && gestureClassifier != null && resultState != null) {
+                            val skeletonBmp = createSkeletonBitmap(resultState!!, rotatedBitmap.width, rotatedBitmap.height, isFrontCamera)
+                            val char = gestureClassifier.classify(skeletonBmp)
+
+                            val currentTime = System.currentTimeMillis()
+                            if (char.isNotEmpty()) {
+                                if (char != currentCandidate) {
+                                    currentCandidate = char
+                                    candidateStartTime = currentTime
+                                } else {
+                                    val elapsed = currentTime - candidateStartTime
+                                    analysisProgress = (elapsed / 2000f).coerceIn(0f, 1f)
+
+                                    if (elapsed >= 2000L) {
+                                        if (recognizedText.isEmpty() || recognizedText.last().toString() != char) {
+                                            recognizedText += char
+                                        }
+                                        candidateStartTime = currentTime // Сброс таймера после успеха
+                                    }
+                                }
+                            } else {
+                                currentCandidate = ""
+                                analysisProgress = 0f
+                            }
+                            skeletonBmp.recycle()
+                        } else {
+                            currentCandidate = ""
+                            analysisProgress = 0f
+                        }
+
+                        lastBitmap = rotatedBitmap
+                        bitmap.recycle()
+                    } catch (e: Exception) { Log.e(TAG_LOG, "Analyzer error: ${e.message}") }
+                    finally { proxy.close() }
+                }
+            }
         cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageAnalysis)
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .consumeWindowInsets(WindowInsets.systemBars.only(WindowInsetsSides.Bottom))
-    ) {
-        // Камера
+    Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
 
-        // Рисование скелета руки поверх камеры
+        // Отрисовка скелета на экране
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawContext.canvas.nativeCanvas.apply {
                 resultState?.let { res ->
@@ -247,102 +285,77 @@ fun CameraRecognitionScreen(navController: NavController) {
             }
         }
 
-        // Кнопка выхода (назад)
-        IconButton(
-            onClick = { navController.popBackStack() },
-            modifier = Modifier.align(Alignment.TopStart).padding(16.dp)
-        ) {
+        // Интерфейс управления
+        IconButton(onClick = { navController.popBackStack() }, modifier = Modifier.align(Alignment.TopStart).padding(48.dp)) {
             Icon(Icons.Filled.ArrowBack, null, tint = Color.White, modifier = Modifier.size(32.dp))
         }
-
-        // Кнопка переключения камер
-        IconButton(
-            onClick = { cameraSelector = if (isFrontCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA },
-            modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
-        ) {
+        IconButton(onClick = { cameraSelector = if (isFrontCamera) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA }, modifier = Modifier.align(Alignment.TopEnd).padding(48.dp)) {
             Icon(Icons.Filled.FlipCameraAndroid, null, tint = Color.White, modifier = Modifier.size(32.dp))
         }
 
-        // Индикатор обнаружения руки
-        Column(
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 80.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Surface(
-                color = Color.Black.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(12.dp)
+        // Индикатор процесса распознавания
+        if (currentCandidate.isNotEmpty()) {
+            Column(
+                modifier = Modifier.align(Alignment.Center).padding(bottom = 200.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text(
-                    if (hasHand) "Рука обнаружена" else "Покажите руку",
-                    color = if (hasHand) Color(0xFF4CAF50) else Color.White,
-                    modifier = Modifier.padding(12.dp),
-                    fontSize = 18.sp
+                Surface(color = Color.Black.copy(alpha = 0.6f), shape = RoundedCornerShape(16.dp)) {
+                    Text(
+                        "Жест: $currentCandidate",
+                        color = Color.Yellow,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                LinearProgressIndicator(
+                    progress = { analysisProgress },
+                    modifier = Modifier.width(180.dp).height(10.dp).clip(RoundedCornerShape(5.dp)),
+                    color = Color(0xFF4CAF50),
+                    trackColor = Color.White.copy(alpha = 0.3f)
                 )
             }
         }
 
-        // --- ГЛАВНЫЙ ТЕКСТОВЫЙ БЛОК (УВЕЛИЧЕННЫЙ) ---
+        // Текстовое окно
         Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 20.dp, end = 20.dp, bottom = 60.dp) // Отступ от низа
-                .fillMaxWidth()
-                .height(200.dp) // ЗНАЧИТЕЛЬНО УВЕЛИЧЕННАЯ ВЫСОТА
-                .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
-                .padding(16.dp)
+            modifier = Modifier.align(Alignment.BottomCenter).padding(20.dp)
+                .fillMaxWidth().height(180.dp).background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(24.dp)).padding(16.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.Top // Кнопка очистки останется сверху в углу
-            ) {
-                // Основное текстовое поле со скроллом
+            Row(modifier = Modifier.fillMaxSize()) {
                 Text(
-                    text = recognizedText.ifEmpty { "Распознанный текст..." },
+                    text = recognizedText.ifEmpty { "Удерживайте жест 3 секунды..." },
                     color = if (recognizedText.isEmpty()) Color.Gray else Color.White,
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .verticalScroll(scrollState) // Возможность листать длинный текст
+                    fontSize = 22.sp,
+                    modifier = Modifier.weight(1f).verticalScroll(scrollState)
                 )
-
-                Spacer(Modifier.width(12.dp))
-
-                // Кнопка очистки (корзина)
-                IconButton(
-                    onClick = { recognizedText = "" },
-                    modifier = Modifier
-                        .size(44.dp)
-                        .background(Color.White.copy(alpha = 0.1f), CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Delete,
-                        contentDescription = "Очистить",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
+                Column {
+                    IconButton(onClick = { recognizedText = "" }, modifier = Modifier.background(Color.White.copy(alpha = 0.1f), CircleShape)) {
+                        Icon(Icons.Filled.Delete, null, tint = Color.White)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    IconButton(onClick = { recognizedText += " " }, modifier = Modifier.background(Color.White.copy(alpha = 0.1f), CircleShape)) {
+                        Icon(Icons.Filled.SpaceBar, null, tint = Color.White)
+                    }
                 }
             }
         }
     }
 }
 
-fun drawHandSkeleton(
-    canvas: android.graphics.Canvas,
-    result: HandLandmarkerResult,
-    width: Float,
-    height: Float,
-    isMirror: Boolean
-) {
+fun drawHandSkeleton(canvas: android.graphics.Canvas, result: HandLandmarkerResult, width: Float, height: Float, isMirror: Boolean) {
     val linePaint = Paint().apply {
         color = android.graphics.Color.WHITE
         strokeWidth = 6f
         isAntiAlias = true
         strokeCap = Paint.Cap.ROUND
-        setShadowLayer(3f, 0f, 0f, android.graphics.Color.BLACK)
+        setShadowLayer(3f, 0f, 0f, android.graphics.Color.BLACK) // Тень для линий
     }
-    val dotPaint = Paint().apply { color = android.graphics.Color.CYAN; isAntiAlias = true }
+    val dotPaint = Paint().apply {
+        color = android.graphics.Color.CYAN
+        isAntiAlias = true
+    }
     val dotOutlinePaint = Paint().apply {
         color = android.graphics.Color.BLACK
         style = Paint.Style.STROKE
@@ -356,20 +369,24 @@ fun drawHandSkeleton(
 
         HAND_CONNECTIONS.forEach { (a, b) ->
             if (a < landmarks.size && b < landmarks.size) {
-                canvas.drawLine(
-                    getX(landmarks[a].x()), getY(landmarks[a].y()),
-                    getX(landmarks[b].x()), getY(landmarks[b].y()),
-                    linePaint
-                )
+                canvas.drawLine(getX(landmarks[a].x()), getY(landmarks[a].y()), getX(landmarks[b].x()), getY(landmarks[b].y()), linePaint)
             }
         }
         landmarks.forEach { pt ->
             val cx = getX(pt.x())
             val cy = getY(pt.y())
             canvas.drawCircle(cx, cy, 8f, dotPaint)
-            canvas.drawCircle(cx, cy, 8f, dotOutlinePaint)
+            canvas.drawCircle(cx, cy, 8f, dotOutlinePaint) // Черный контур
         }
     }
+}
+
+fun createSkeletonBitmap(result: HandLandmarkerResult, width: Int, height: Int, isMirror: Boolean): Bitmap {
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    canvas.drawColor(android.graphics.Color.BLACK)
+    drawHandSkeleton(canvas, result, width.toFloat(), height.toFloat(), isMirror)
+    return bitmap
 }
 
 fun openWebPage(context: Context, url: String) {

@@ -79,4 +79,5 @@ dependencies {
     implementation("io.ktor:ktor-client-core:${ktorVersion}")
     implementation("io.ktor:ktor-client-content-negotiation:${ktorVersion}")
     implementation("io.ktor:ktor-serialization-kotlinx-json:${ktorVersion}")
+    implementation("org.tensorflow:tensorflow-lite:2.14.0")
 }

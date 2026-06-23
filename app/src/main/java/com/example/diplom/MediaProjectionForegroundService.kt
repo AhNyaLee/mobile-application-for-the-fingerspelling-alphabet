@@ -19,13 +19,8 @@ class MediaProjectionForegroundService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "ЛОГ 10"
 
-        // 🔥 Deferred для синхронизации готовности сервиса
         private var serviceReadyDeferred: CompletableDeferred<Unit>? = null
 
-        /**
-         * Запускает сервис и возвращает Deferred, который завершится,
-         * когда сервис вызовет startForeground()
-         */
         fun startServiceAndWait(context: Context): CompletableDeferred<Unit> {
             serviceReadyDeferred = CompletableDeferred()
             val intent = Intent(context, MediaProjectionForegroundService::class.java)
@@ -43,7 +38,6 @@ class MediaProjectionForegroundService : Service() {
             serviceReadyDeferred = null
         }
 
-        /** Вызывается из сервиса при успешном старте */
         internal fun onServiceReady() {
             serviceReadyDeferred?.complete(Unit)
         }
@@ -64,7 +58,6 @@ class MediaProjectionForegroundService : Service() {
         startForeground(NOTIFICATION_ID, notification)
         Log.d(TAG, "MediaProjectionForegroundService: startForeground выполнен")
 
-        // 🔥 Сигнализируем, что сервис готов
         onServiceReady()
 
         return START_NOT_STICKY

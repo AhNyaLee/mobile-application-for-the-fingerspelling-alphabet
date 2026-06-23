@@ -17,7 +17,7 @@ object SupabaseClient {
         val prefs = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
         var userId = prefs.getString("user_id", null)
         if (userId == null) {
-            userId = UUID.randomUUID().toString().substring(0, 8)  // Короткий уникальный ID
+            userId = UUID.randomUUID().toString().substring(0, 8)
             prefs.edit().putString("user_id", userId).apply()
         }
         return userId
